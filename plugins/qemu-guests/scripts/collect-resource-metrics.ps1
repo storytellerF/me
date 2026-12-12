@@ -41,6 +41,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Pin the PATH-selected client for this run. Both Windows and Git OpenSSH
+# accept drive paths with forward slashes. Pass paths as values of
+# single expansion tokens so OpenSSH never parses path text as % or ${...}.
+# Keep quotes around each token to preserve braces in Git for Windows.
+$ssh = Get-Command ssh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+$ReportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
+$reportDirectory = Split-Path -Parent $ReportPath
+New-Item -ItemType Directory -Path $reportDirectory -Force | Out-Null
+$env:QEMU_METRICS_KNOWN_HOSTS = (Join-Path $reportDirectory 'known_hosts').Replace('\', '/')
+$env:QEMU_METRICS_IDENTITY = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SshKeyPath).Replace('\', '/')
+
 # Create a new list to store metric samples.
 function New-MetricList {
     return ,([System.Collections.Generic.List[double]]::new())
@@ -128,7 +139,8 @@ $previousGuestIdle = $null
 #
 # The loop catches exceptions (e.g., SSH failures) and continues sampling.
 # Errors are counted and reported in the final JSON output.
-while (-not (Test-Path -LiteralPath $StopFile)) {
+# A short command can finish during PowerShell startup. Always try once.
+do {
     try {
         $sampleTime = Get-Date
         # --- Host metrics ---
@@ -149,17 +161,18 @@ while (-not (Test-Path -LiteralPath $StopFile)) {
         # --- Guest metrics via SSH ---
         # Query the guest for CPU and memory stats in a single SSH call.
         # This is more efficient than separate calls.
+        if (-not $ssh) { throw "ssh.exe was not found on PATH." }
         $sshArguments = @(
             "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=NUL",
+            "-o", 'UserKnownHostsFile=''${QEMU_METRICS_KNOWN_HOSTS}''',
             "-o", "LogLevel=ERROR",
             "-o", "ConnectTimeout=3",
             "-p", $SshPort,
-            "-i", $SshKeyPath,
+            "-o", 'IdentityFile=''${QEMU_METRICS_IDENTITY}''',
             "root@127.0.0.1",
             "head -n 1 /proc/stat; grep -E '^(MemTotal|MemAvailable):' /proc/meminfo"
         )
-        $guestLines = @(& ssh.exe @sshArguments)
+        $guestLines = @(& $ssh.Source @sshArguments)
         if ($LASTEXITCODE -ne 0 -or $guestLines.Count -lt 3) {
             throw "Guest resource query failed with exit code $LASTEXITCODE."
         }
@@ -205,8 +218,9 @@ while (-not (Test-Path -LiteralPath $StopFile)) {
         if (-not $firstSamplingError) { $firstSamplingError = $_.Exception.Message }
     }
 
+    if (Test-Path -LiteralPath $StopFile) { break }
     Start-Sleep -Seconds $IntervalSeconds
-}
+} until (Test-Path -LiteralPath $StopFile)
 
 # --- Read stop file and build report ---
 # The stop file contains the test command's exit code and duration.
@@ -251,8 +265,6 @@ $report = [ordered]@{
 # --- Write the report ---
 # Use atomic write (temp file + move) to avoid partial reads.
 # The report is written in UTF-8 with depth 6 to support nested objects.
-$reportDirectory = Split-Path -Parent $ReportPath
-New-Item -ItemType Directory -Path $reportDirectory -Force | Out-Null
 $temporaryReport = "$ReportPath.tmp.$PID"
 $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $temporaryReport -Encoding UTF8
 Move-Item -LiteralPath $temporaryReport -Destination $ReportPath -Force
